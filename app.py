@@ -33,468 +33,60 @@ logging.basicConfig(level=logging.INFO)
 _log = logging.getLogger("ecocom2")
 
 # ====================================================================
-# SEGURIDAD — constantes y utilidades (tomadas/adaptadas de app v8)
+# SEGURIDAD — constantes y utilidades modularizadas en utils/security.py
 # ====================================================================
-MAX_INTENTOS_ADMIN = 5
-BLOQUEO_ADMIN_SEGUNDOS = 300          # 5 min de bloqueo tras demasiados intentos
-MAX_BYTES_FOTO = 8 * 1024 * 1024      # 8 MB por foto
-MAX_PIXELES_FOTO = 40_000_000         # evita "bombas de descompresión"
-MAX_LADO_FOTO = 1600                  # lado mayor al que se reducen las fotos para analizarlas
-APP_BUILD = "19-oct-2026 voz"         # sello para comprobar qué versión está corriendo
-MAX_LARGO_MENSAJE_BOT = 500           # caracteres por mensaje a EcoBot
-MAX_MENSAJES_BOT_HORA = 30            # mensajes a EcoBot por sesión y hora
-MAX_LARGO_TEXTO_LIBRE = 600           # observaciones / referencia
-
-_LOCK_DB = threading.Lock()
-
-
-def esc(valor) -> str:
-    """Escapa cualquier texto escrito por un usuario antes de meterlo en HTML
-    (unsafe_allow_html, popups de folium, etc.). Evita XSS almacenado: sin
-    esto, una 'Referencia' como <img src=x onerror=...> se ejecutaría en el
-    navegador de TODO el que abra el mapa, incluido el administrador."""
-    return _html.escape(str(valor if valor is not None else ""), quote=True)
-
-
-def limpiar_texto_libre(txt: str, max_len: int = MAX_LARGO_TEXTO_LIBRE) -> str:
-    """Quita caracteres de control y recorta el largo de un texto libre."""
-    txt = "".join(ch for ch in (txt or "") if ch == "\n" or ch >= " ")
-    # Sin enlaces: el mapa es público y alguien podría pegar un link de phishing/spam
-    txt = re.sub(r"(https?://|www\.)\S+", "[enlace eliminado]", txt, flags=re.IGNORECASE)
-    # Sin celulares: un número escrito en 'Observaciones' queda visible en el mapa público
-    txt = re.sub(r"(?<!\d)(?:\+?57[\s.-]?)?3\d{2}[\s.-]?\d{3}[\s.-]?\d{4}(?!\d)",
-                 "[número oculto]", txt)
-    return txt.strip()[:max_len]
-
-
-def seguro_excel(valor):
-    """Evita 'inyección de fórmulas' en Excel: si un texto empieza con = + - @
-    Excel lo ejecutaría como fórmula al abrir el archivo. Se antepone un
-    apóstrofo para que se lea como texto."""
-    if isinstance(valor, str) and valor[:1] in ("=", "+", "-", "@", "\t", "\r"):
-        return "'" + valor
-    return valor
-
-
-_EMOJI_RE = re.compile(
-    "[\U0001F000-\U0001FAFF\u2300-\u23FF\u2600-\u27BF\u2B00-\u2BFF"
-    "\uFE0F\u200D\u20E3\u2139\u2122]")
-
-
-def sin_emojis(txt):
-    """Quita emojis de un texto (por ejemplo, de reportes viejos guardados
-    cuando la app los usaba) y deja los espacios ordenados."""
-    if not isinstance(txt, str):
-        return txt
-    return re.sub(r"\s{2,}", " ", _EMOJI_RE.sub("", txt)).strip()
-
-
-def semaforo(niv) -> str:
-    """Devuelve 'rojo', 'amarillo' o 'verde' a partir del texto de
-    clasificación. Reconoce las palabras (crítico / amarillo / verde) y
-    también los reportes antiguos que traen el círculo de color."""
-    t = str(niv or "").lower()
-    if "\U0001F534" in t or "crítico" in t or "critico" in t or "rojo" in t:
-        return "rojo"
-    if "\U0001F7E1" in t or "amarillo" in t or "mixto" in t:
-        return "amarillo"
-    return "verde"
-
-
-def _sal_respaldo() -> str:
-    """Secreto para ocultar los teléfonos en el respaldo. Se configura en
-    Secrets como BACKUP_SALT (cualquier texto largo y secreto)."""
-    try:
-        sal = str(st.secrets.get("BACKUP_SALT", "")).strip()
-    except Exception:
-        sal = ""
-    return sal or os.environ.get("ECOCOM2_BACKUP_SALT", "").strip()
-
-
-def pseudonimo_residente(codigo: str) -> str:
-    """Convierte el teléfono/código de un residente en una 'huella' que no se
-    puede revertir (HMAC-SHA256 con secreto). Sirve para reconocer al mismo
-    residente sin publicar su número. Sin BACKUP_SALT devuelve '' (el dato
-    simplemente no se respalda: privacidad primero)."""
-    codigo = (codigo or "").strip().lower()
-    sal = _sal_respaldo()
-    if not codigo or not sal:
-        return ""
-    if codigo.startswith("h:"):
-        return codigo
-    return "h:" + hmac.new(sal.encode("utf-8"), codigo.encode("utf-8"),
-                           hashlib.sha256).hexdigest()[:32]
-
-
-def coincide_residente(guardado, buscado) -> bool:
-    """True si el código/teléfono 'buscado' corresponde al guardado en un
-    reporte, ya sea guardado en claro o como huella (reportes restaurados)."""
-    g = (guardado or "").strip().lower()
-    b = (buscado or "").strip().lower()
-    if not g or not b:
-        return False
-    if g == b:
-        return True
-    if g.startswith("h:"):
-        h = pseudonimo_residente(b)
-        return bool(h) and hmac.compare_digest(g, h)
-    return False
-
-
-def contacto_visible(valor) -> str:
-    """Para exportar: no mostrar huellas como si fueran teléfonos."""
-    v = (valor or "")
-    return "(protegido)" if str(v).startswith("h:") else v
-
-
-def solo_b64(valor) -> str:
-    """Deja únicamente caracteres válidos de base64 (nada que rompa un src=)."""
-    return re.sub(r"[^A-Za-z0-9+/=]", "", str(valor or ""))
-
-
-def nombre_archivo_seguro(nombre: str) -> str:
-    """Deja solo letras, números, guion y punto — sin rutas ni '..'."""
-    base = re.sub(r"[^A-Za-z0-9._-]", "_", os.path.basename(nombre or ""))
-    return base.lstrip(".")[:80] or "archivo.jpg"
+from utils.security import (
+    APP_BUILD,
+    BLOQUEO_ADMIN_SEGUNDOS,
+    DURACION_SESION_ADMIN_SEG,
+    MAX_BUSQUEDAS_HIST_GLOBAL,
+    MAX_BYTES_FOTO,
+    MAX_INTENTOS_ADMIN,
+    MAX_LADO_FOTO,
+    MAX_LARGO_MENSAJE_BOT,
+    MAX_LARGO_TEXTO_LIBRE,
+    MAX_MENSAJES_BOT_GLOBAL_HORA,
+    MAX_MENSAJES_BOT_HORA,
+    MAX_PIXELES_FOTO,
+    _LOCK_DB,
+    _estado_rate_limit,
+    _sal_respaldo,
+    admin_sesion_vigente,
+    coincide_residente,
+    contacto_visible,
+    ecobot_cupo_disponible,
+    esc,
+    limpiar_texto_libre,
+    nombre_archivo_seguro,
+    pseudonimo_residente,
+    seguro_excel,
+    semaforo,
+    sin_emojis,
+    solo_b64,
+    verificar_credenciales_admin,
+)
 
 # ====================================================================
-# PERSISTENCIA — SQLite en vez de JSON en /tmp
+# PERSISTENCIA Y RESPALDO — modularizados en utils/storage.py
 # ====================================================================
-DB_PATH = Path(__file__).resolve().parent / "data" / "ecocom2.db"
-DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-
-_CAMPOS    = ["Código","Sector","Referencia","Objetos","Peso (Kg)",
-              "Predominante","Clasificación","Lat","Lon","Fecha","Estado","FotoB64",
-              "Observaciones","NotaVozB64","FotosExtraB64","CodigoResidente","PHash",
-              "Confirmaciones","FotoClasificadaB64","FotoResueltaB64","FotoResueltaURL",
-              "FechaResuelto","ReportesFalsos","FotoURL","FotoClasificadaURL"]
-_COLUMNAS  = ["codigo","sector","referencia","objetos","peso_kg",
-              "predominante","clasificacion","lat","lon","fecha","estado","foto_b64",
-              "observaciones","nota_voz_b64","fotos_extra_b64","residente_codigo","phash",
-              "confirmaciones","foto_clasificada_b64","foto_resuelta_b64","foto_resuelta_url",
-              "fecha_resuelto","reportes_falsos","foto_url","foto_clasificada_url"]
-
-def _conectar_db():
-    """Conexión SQLite segura ante varias sesiones a la vez: modo WAL (los
-    lectores no bloquean al escritor) y espera de hasta 30 s si la base está
-    ocupada, en vez de fallar al instante y perder el reporte."""
-    conn = sqlite3.connect(str(DB_PATH), timeout=30.0, check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    try:
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
-        conn.execute("PRAGMA busy_timeout=30000;")
-    except sqlite3.Error:
-        pass
-    return conn
-
-def _crear_tabla():
-    try:
-        with _conectar_db() as conn:
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS reportes (
-                    codigo TEXT PRIMARY KEY,
-                    sector TEXT,
-                    referencia TEXT,
-                    objetos INTEGER,
-                    peso_kg REAL,
-                    predominante TEXT,
-                    clasificacion TEXT,
-                    lat REAL,
-                    lon REAL,
-                    fecha TEXT,
-                    estado TEXT,
-                    foto_b64 TEXT,
-                    observaciones TEXT
-                )
-            """)
-            # Migración suave: agregar columnas nuevas si la tabla ya
-            # existía de una versión anterior. SQLite no soporta
-            # "ADD COLUMN IF NOT EXISTS", así que intentamos y
-            # silenciamos el error si la columna ya existe.
-            for col_sql in ["observaciones TEXT", "nota_voz_b64 TEXT",
-                            "fotos_extra_b64 TEXT", "residente_codigo TEXT",
-                            "phash TEXT", "confirmaciones INTEGER DEFAULT 0",
-                            "foto_clasificada_b64 TEXT", "foto_resuelta_b64 TEXT",
-                            "foto_resuelta_url TEXT", "fecha_resuelto TEXT",
-                            "reportes_falsos INTEGER DEFAULT 0",
-                            "foto_url TEXT", "foto_clasificada_url TEXT"]:
-                try:
-                    conn.execute(f"ALTER TABLE reportes ADD COLUMN {col_sql}")
-                except Exception:
-                    pass
-    except Exception as e:
-        _log.error("No se pudo crear/migrar la tabla de reportes: %s", e)
-
-_crear_tabla()
-
-def cargar_reportes_disco():
-    try:
-        with _conectar_db() as conn:
-            filas = conn.execute("SELECT * FROM reportes ORDER BY fecha ASC").fetchall()
-        lista = [
-            {campo: fila[col] for campo, col in zip(_CAMPOS, _COLUMNAS)}
-            for fila in filas
-        ]
-        for r in lista:   # reportes antiguos traen emojis: se limpian al leerlos
-            for k in ("Estado", "Clasificación", "Predominante"):
-                if k in r:
-                    r[k] = sin_emojis(r[k])
-        return lista
-    except Exception as e:
-        _log.error("No se pudieron cargar los reportes: %s", e)
-        return []
-
-def _guardar_sqlite(reportes, eliminados=None, borrar_todo=False):
-    """Escribe los reportes en la base SQLite local.
-
-    ANTES esta función hacía DELETE de toda la tabla y reinsertaba lo que
-    hubiera en la memoria de ESA sesión. Con dos personas usando la app a la
-    vez, quien guardaba segundo borraba los reportes nuevos de la otra, y
-    cualquier error se tragaba en silencio. AHORA:
-      - Hace UPSERT (inserta o actualiza) reporte por reporte, en una sola
-        transacción.
-      - Solo borra lo que se le pide explícitamente (eliminados) o todo si
-        borrar_todo=True (zona de peligro del admin).
-    Devuelve True si guardó bien, False si falló (y deja el error en el log).
-    """
-    try:
-        with _LOCK_DB:
-            with _conectar_db() as conn:
-                if borrar_todo:
-                    conn.execute("DELETE FROM reportes")
-                elif eliminados:
-                    conn.executemany("DELETE FROM reportes WHERE codigo = ?",
-                                     [(c,) for c in eliminados])
-                if reportes:
-                    conn.executemany(
-                        f"INSERT OR REPLACE INTO reportes ({','.join(_COLUMNAS)}) "
-                        f"VALUES ({','.join('?' * len(_COLUMNAS))})",
-                        [tuple(r.get(campo) for campo in _CAMPOS) for r in reportes]
-                    )
-        return True
-    except Exception as e:
-        _log.error("Fallo guardando en SQLite: %s", e)
-        return False
-
-
-def _sincronizar_con_db(reportes, eliminados=None):
-    """Trae a la lista en memoria los reportes que OTRAS sesiones hayan
-    guardado en la base y esta sesión todavía no conoce, para que al guardar
-    no se pierdan ni se sobrescriban. Modifica 'reportes' en el lugar."""
-    try:
-        excluidos = set(eliminados or [])
-        conocidos = {r.get("Código") for r in reportes}
-        for r_db in cargar_reportes_disco():
-            cod = r_db.get("Código")
-            if cod and cod not in conocidos and cod not in excluidos:
-                reportes.append(r_db)
-    except Exception as e:
-        _log.error("Fallo sincronizando con la base: %s", e)
-
-
-def generar_codigo(prefijo: str, base: int) -> str:
-    """Genera un código único (REP-205, CRIT-512...). ANTES se usaba
-    len(reportes)+base: si el admin borraba un reporte, el siguiente nuevo
-    repetía un código ya existente y, con INSERT OR REPLACE, habría
-    SOBRESCRITO el reporte de otra persona (y su foto en GitHub)."""
-    usados = {r.get("Código") for r in st.session_state.get("reportes", [])}
-    try:
-        usados |= {r.get("Código") for r in cargar_reportes_disco()}
-    except Exception:
-        pass
-    numeros = [int(m.group(1)) for c in usados if c
-               for m in [re.match(rf"^{re.escape(prefijo)}-(\d+)$", c)] if m]
-    n = max(numeros + [base - 1]) + 1
-    return f"{prefijo}-{n}"
-
-
-RESPALDO_PATH_REPO = "data_backup/reportes_backup.json"
-# Campos livianos para el respaldo — a propósito NO incluye FotoB64,
-# NotaVozB64 ni FotosExtraB64 (pesan mucho en base64 y harían crecer el
-# historial de git muy rápido). Si el contenedor se borra por completo,
-# el respaldo recupera el 100% de la ubicación/estado/clasificación de
-# cada reporte — solo se pierden las imágenes, no los datos operativos.
-_CAMPOS_RESPALDO = ["Código","Sector","Referencia","Objetos","Peso (Kg)",
-                    "Predominante","Clasificación","Lat","Lon","Fecha","Estado",
-                    "Observaciones","CodigoResidente","Confirmaciones",
-                    "FechaResuelto","FotoResueltaURL","ReportesFalsos",
-                    "FotoURL","FotoClasificadaURL"]
-
-
-def _github_config():
-    """Lee la configuración del respaldo desde st.secrets. Si no está
-    configurada, devuelve (None, None, None) — el respaldo queda
-    simplemente desactivado, sin romper nada del resto de la app."""
-    try:
-        token = st.secrets.get("GITHUB_TOKEN", "").strip()
-        repo = st.secrets.get("GITHUB_REPO", "").strip()
-        branch = (str(st.secrets.get("GITHUB_BRANCH_DATOS", "")).strip()
-                  or st.secrets.get("GITHUB_BRANCH", "main").strip() or "main")
-        if token and repo:
-            return token, repo, branch
-    except Exception:
-        pass
-    return None, None, None
-
-
-def respaldar_en_github(reportes: list):
-    """Sube un respaldo liviano de los reportes (sin fotos/audio) a un
-    archivo JSON dentro del propio repositorio de GitHub. Como Streamlit
-    Cloud clona el repo desde cero en cada reinicio, este respaldo
-    sobrevive aunque el disco del contenedor se borre por completo.
-
-    Devuelve (True, "") si funcionó, o (False, "motivo del error") si
-    no — antes esta función fallaba en silencio y el botón manual
-    mostraba 'éxito' aunque el respaldo real hubiera fallado (ej. token
-    inválido o sin permisos), lo cual ocultaba el problema real."""
-    token, repo, branch = _github_config()
-    if not token:
-        return False, "El respaldo no está configurado (falta GITHUB_TOKEN o GITHUB_REPO en Secrets)."
-    try:
-        import requests
-        reportes_ligeros = [
-            {c: r.get(c) for c in _CAMPOS_RESPALDO} for r in reportes
-        ]
-        # PRIVACIDAD: el repositorio puede ser público, así que el teléfono
-        # nunca se sube en claro: se sube una huella irreversible (o nada,
-        # si falta BACKUP_SALT en Secrets).
-        for _rl in reportes_ligeros:
-            _rl["CodigoResidente"] = pseudonimo_residente(_rl.get("CodigoResidente", ""))
-        contenido = json.dumps(reportes_ligeros, ensure_ascii=False, indent=2)
-        contenido_b64 = base64.b64encode(contenido.encode("utf-8")).decode("utf-8")
-
-        url = f"https://api.github.com/repos/{repo}/contents/{RESPALDO_PATH_REPO}"
-        headers = {"Authorization": f"token {token}",
-                   "Accept": "application/vnd.github+json"}
-
-        r_get = requests.get(url, headers=headers, params={"ref": branch}, timeout=10)
-        sha = r_get.json().get("sha") if r_get.status_code == 200 else None
-
-        payload = {
-            "message": f"Respaldo automático EcoCom2 — {datetime.now():%Y-%m-%d %H:%M} [skip ci]",
-            "content": contenido_b64,
-            "branch": branch,
-        }
-        if sha:
-            payload["sha"] = sha
-
-        r_put = requests.put(url, headers=headers, json=payload, timeout=10)
-        if r_put.status_code in (200, 201):
-            return True, ""
-        detalle = ""
-        try:
-            detalle = r_put.json().get("message", "")
-        except Exception:
-            pass
-        return False, f"GitHub respondió {r_put.status_code}: {detalle or 'error desconocido'}"
-    except Exception as e:
-        return False, f"Error de conexión: {e}"
-
-
-def subir_foto_evidencia_github(imagen_bytes: bytes, nombre_archivo: str,
-                                 carpeta: str = "evidencias_resueltos"):
-    """Sube una foto (bytes JPEG) al repo de GitHub, bajo la carpeta
-    indicada, y devuelve la URL pública en raw.githubusercontent.com.
-
-    Esto existe por DOS motivos:
-    1. WhatsApp no permite adjuntar una imagen automáticamente en un link
-       wa.me — solo texto — así que la única forma de que el residente
-       vea la foto con un toque es mandarle un link directo a una imagen
-       ya alojada en algún lugar público.
-    2. El disco del contenedor de Streamlit Cloud se borra por completo
-       en cada reinicio — las fotos guardadas SOLO en la base SQLite
-       local se pierden ahí, aunque el resto de los datos del reporte
-       sobreviva gracias al respaldo liviano en GitHub. Subir también la
-       foto como archivo (no solo como base64 en la base de datos) hace
-       que la evidencia sea permanente de verdad, sin depender del disco
-       efímero del contenedor.
-
-    Devuelve (url, error)."""
-    token, repo, branch = _github_config()
-    if not token:
-        return None, "El respaldo en GitHub no está configurado (falta GITHUB_TOKEN o GITHUB_REPO en Secrets)."
-    if not imagen_bytes:
-        return None, "No hay imagen para subir."
-    try:
-        import requests
-        contenido_b64 = base64.b64encode(imagen_bytes).decode("utf-8")
-        ruta_repo = f"{nombre_archivo_seguro(carpeta)}/{nombre_archivo_seguro(nombre_archivo)}"
-        url_api = f"https://api.github.com/repos/{repo}/contents/{ruta_repo}"
-        headers = {"Authorization": f"token {token}",
-                   "Accept": "application/vnd.github+json"}
-
-        r_get = requests.get(url_api, headers=headers, params={"ref": branch}, timeout=10)
-        sha = r_get.json().get("sha") if r_get.status_code == 200 else None
-
-        payload = {
-            "message": f"Evidencia — {ruta_repo} [skip ci]",
-            "content": contenido_b64,
-            "branch": branch,
-        }
-        if sha:
-            payload["sha"] = sha
-
-        r_put = requests.put(url_api, headers=headers, json=payload, timeout=15)
-        if r_put.status_code in (200, 201):
-            return f"https://raw.githubusercontent.com/{repo}/{branch}/{ruta_repo}", ""
-        detalle = ""
-        try:
-            detalle = r_put.json().get("message", "")
-        except Exception:
-            pass
-        return None, f"GitHub respondió {r_put.status_code}: {detalle or 'error desconocido'}"
-    except Exception as e:
-        return None, f"Error de conexión: {e}"
-
-
-def restaurar_desde_github_si_vacio():
-    """Si la app arrancó con la base de datos local vacía (señal de que
-    el contenedor se reinició y se borró el disco), intenta recuperar
-    el último respaldo guardado en GitHub para no perder el historial
-    completo de reportes de la comunidad."""
-    if st.session_state.get("reportes"):
-        return
-    token, repo, branch = _github_config()
-    if not token:
-        return
-    try:
-        import requests
-        url = f"https://api.github.com/repos/{repo}/contents/{RESPALDO_PATH_REPO}"
-        headers = {"Authorization": f"token {token}",
-                   "Accept": "application/vnd.github+json"}
-        r = requests.get(url, headers=headers, params={"ref": branch}, timeout=10)
-        if r.status_code != 200:
-            return
-        contenido_b64 = r.json().get("content", "")
-        contenido = base64.b64decode(contenido_b64).decode("utf-8")
-        reportes_restaurados = json.loads(contenido)
-        if reportes_restaurados:
-            for _r in reportes_restaurados:
-                for _k in ("Estado", "Clasificación", "Predominante"):
-                    if _k in _r:
-                        _r[_k] = sin_emojis(_r[_k])
-            st.session_state.reportes = reportes_restaurados
-            _guardar_sqlite(reportes_restaurados)
-    except Exception:
-        pass
-
-
-def guardar_reportes_disco(reportes, eliminados=None, borrar_todo=False):
-    """Guarda en SQLite local (rápido, para uso normal de la app) Y
-    respalda en GitHub (lento pero sobrevive a un reinicio completo del
-    contenedor de Streamlit Cloud). 'eliminados' son los códigos que hay
-    que borrar de verdad; 'borrar_todo' vacía la tabla (solo admin)."""
-    if not borrar_todo:
-        _sincronizar_con_db(reportes, eliminados)
-    ok = _guardar_sqlite(reportes, eliminados=eliminados, borrar_todo=borrar_todo)
-    if not ok:
-        try:
-            st.warning("No se pudo guardar en la base local. Tu reporte sigue en "
-                       "pantalla, pero avísale a la administración si se repite.")
-        except Exception:
-            pass
-    respaldar_en_github(reportes)
+from utils.storage import (
+    DB_PATH,
+    RESPALDO_PATH_REPO,
+    _CAMPOS,
+    _CAMPOS_RESPALDO,
+    _COLUMNAS,
+    _conectar_db,
+    _crear_tabla,
+    _github_config,
+    _guardar_sqlite,
+    _sincronizar_con_db,
+    cargar_reportes_disco,
+    generar_codigo,
+    guardar_reportes_disco,
+    respaldar_en_github,
+    restaurar_desde_github_si_vacio,
+    subir_foto_evidencia_github,
+)
 
 # ====================================================================
 # 1. CONFIGURACIÓN
@@ -1889,85 +1481,7 @@ def boton_whatsapp_html(url: str, texto: str) -> str:
             f'text-align:center;width:100%;box-sizing:border-box;">{texto}</a>')
 
 
-DURACION_SESION_ADMIN_SEG = 60 * 60   # la sesión de admin caduca a la hora
-
-
-def verificar_credenciales_admin(password_ingresada: str):
-    """Verifica la contraseña de administrador SIN que exista en el código.
-    ANTES la clave "ecocom2admin2026" estaba escrita a la vista en este
-    archivo (y en el repositorio de GitHub): cualquiera podía leerla y entrar
-    al panel para borrar o editar reportes. AHORA:
-      - Se lee de st.secrets (ADMIN_PASS_SHA256 = hash, o ADMIN_PASSWORD) o de
-        la variable de entorno ECOCOM2_ADMIN_HASH.
-      - Se compara en tiempo constante (hmac.compare_digest).
-      - Tras MAX_INTENTOS_ADMIN fallos se bloquea el login por 5 minutos.
-      - Si no hay nada configurado, el panel queda CERRADO (no hay clave por
-        defecto).
-    Devuelve (ok, mensaje)."""
-    ahora = time.time()
-    bloqueado_hasta = st.session_state.get("admin_bloqueado_hasta", 0.0)
-    if ahora < bloqueado_hasta:
-        return False, (f"Demasiados intentos fallidos. Intenta de nuevo en "
-                       f"{int(bloqueado_hasta - ahora)} segundos.")
-    if not password_ingresada:
-        return False, "Ingresa la contraseña de administrador."
-
-    hash_ingresado = hashlib.sha256(password_ingresada.encode("utf-8")).hexdigest()
-    hash_configurado = ""
-    try:
-        if "ADMIN_PASS_SHA256" in st.secrets:
-            hash_configurado = str(st.secrets["ADMIN_PASS_SHA256"]).strip().lower()
-        elif "ADMIN_PASSWORD" in st.secrets:
-            hash_configurado = hashlib.sha256(
-                str(st.secrets["ADMIN_PASSWORD"]).encode("utf-8")).hexdigest()
-    except Exception:
-        pass
-    if not hash_configurado:
-        hash_configurado = os.environ.get("ECOCOM2_ADMIN_HASH", "").strip().lower()
-    if not hash_configurado:
-        return False, ("El acceso de administrador no está configurado. Agrega "
-                       "ADMIN_PASS_SHA256 (o ADMIN_PASSWORD) en Settings → Secrets.")
-
-    if hmac.compare_digest(hash_ingresado, hash_configurado):
-        st.session_state.admin_intentos = 0
-        st.session_state.admin_login_ts = ahora
-        return True, "Sesión iniciada"
-
-    intentos = st.session_state.get("admin_intentos", 0) + 1
-    st.session_state.admin_intentos = intentos
-    _log.warning("Intento fallido de acceso admin (%s/%s)", intentos, MAX_INTENTOS_ADMIN)
-    if intentos >= MAX_INTENTOS_ADMIN:
-        st.session_state.admin_bloqueado_hasta = ahora + BLOQUEO_ADMIN_SEGUNDOS
-        st.session_state.admin_intentos = 0
-        return False, "Acceso bloqueado 5 minutos por demasiados intentos fallidos."
-    return False, f"Contraseña incorrecta. Intentos restantes: {MAX_INTENTOS_ADMIN - intentos}."
-
-
-def ecobot_cupo_disponible() -> bool:
-    """Limita cuántas veces por hora una sesión puede llamar a Gemini desde
-    EcoBot. Sin esto, cualquiera podía automatizar mensajes y gastar el cupo
-    gratuito de la GEMINI_API_KEY (que también usa el análisis de fotos),
-    dejando la app sin IA para el resto de los vecinos. Las respuestas ya
-    redactadas (FAQ) no cuentan porque no llaman a Gemini."""
-    ahora = time.time()
-    marcas = [t for t in st.session_state.get("ecobot_marcas", []) if ahora - t < 3600]
-    if len(marcas) >= MAX_MENSAJES_BOT_HORA:
-        st.session_state.ecobot_marcas = marcas
-        return False
-    marcas.append(ahora)
-    st.session_state.ecobot_marcas = marcas
-    return True
-
-
-def admin_sesion_vigente() -> bool:
-    """True si hay sesión admin y no ha caducado. Si caducó, la cierra."""
-    if not st.session_state.get("admin_ok", False):
-        return False
-    inicio = st.session_state.get("admin_login_ts", 0.0)
-    if time.time() - inicio > DURACION_SESION_ADMIN_SEG:
-        st.session_state.admin_ok = False
-        return False
-    return True
+# Autenticación admin, rate-limiting y cupo de EcoBot importados desde utils/security.py
 
 
 def es_residente():
@@ -2940,15 +2454,14 @@ DEMO_LAT, DEMO_LON = 6.2985, -75.5570
 DEMO_DIRECCION = "Calle 102 # 49-22, Santa Cruz, Medellín"
 
 
-# Pon esto en False cuando terminen las pruebas de los evaluadores: el botón
-# desaparece para todos (o, sin tocar el código, MODO_DEMO = "false" en Secrets).
-MOSTRAR_DEMO_SIEMPRE = True
+# Desactivado en producción tras finalizar pruebas de evaluadores.
+# Solo se habilita si MODO_DEMO = "true" en Secrets o para administradores.
+MOSTRAR_DEMO_SIEMPRE = False
 
 
 def demo_habilitado() -> bool:
-    """Si el botón de demostración se muestra en la barra lateral. Con
-    MOSTRAR_DEMO_SIEMPRE = True lo ve todo el mundo; con False solo aparece
-    con ?demo=1, con sesión de administrador o con MODO_DEMO = "true"."""
+    """Controla si el botón de demostración se muestra en la barra lateral.
+    En producción permanece oculto para usuarios generales."""
     try:
         valor = str(st.secrets.get("MODO_DEMO", "")).strip().lower()
     except Exception:
@@ -2957,11 +2470,6 @@ def demo_habilitado() -> bool:
         return False
     if MOSTRAR_DEMO_SIEMPRE or valor in ("1", "true", "si", "sí"):
         return True
-    try:
-        if str(st.query_params.get("demo", "")) == "1":
-            return True
-    except Exception:
-        pass
     return admin_sesion_vigente()
 
 
@@ -4519,7 +4027,12 @@ PAGINAS = ["Reportar y Ver Mapa", "Información"]
 if st.session_state.pop("ir_a_inicio", False):
     st.session_state.menu_radio = PAGINAS[0]   # el bot nos lleva a reportar
     st.session_state.menu_extra = None
-menu_elegido = st.sidebar.radio("Menú", PAGINAS, key="menu_radio")
+menu_elegido = st.sidebar.radio(
+    "Menú",
+    PAGINAS,
+    key="menu_radio",
+    on_change=lambda: st.session_state.update(menu_extra=None),
+)
 
 es_admin = admin_sesion_vigente()
 
@@ -4570,6 +4083,7 @@ if not es_admin:
                 ok_adm, msg_adm = verificar_credenciales_admin(pwd)
                 if ok_adm:
                     st.session_state.admin_ok = True
+                    st.session_state.menu_extra = "Panel Admin"
                     st.success(msg_adm)
                     st.rerun()
                 else:
@@ -4583,6 +4097,9 @@ else:
     if st.sidebar.button("Cerrar sesión", key="adm_logout",
                          use_container_width=True):
         st.session_state.admin_ok = False
+        st.session_state.pop("admin_login_ts", None)
+        if st.session_state.get("menu_extra") == "Panel Admin":
+            st.session_state.menu_extra = None
         st.rerun()
 
 st.sidebar.markdown("---")
@@ -6112,22 +5629,29 @@ if menu == "Inicio y Mapa":
             placeholder="Escribe el mismo código/teléfono que usaste al reportar"
         )
 
-        # Freno al "barrido": como el código/teléfono no es una contraseña,
-        # alguien podría probar números uno tras otro para ver reportes
-        # ajenos. Se cuentan las búsquedas DISTINTAS por sesión y, pasado el
-        # límite, se bloquean un rato (no frena a un atacante decidido que
-        # abra sesiones nuevas, pero sí al curioso y a los scripts simples).
+        # Freno al "barrido": combina límite por sesión (10 / 10 min) y límite
+        # global compartido a nivel de servidor (40 / 10 min) contra scripts
+        # que abran sesiones nuevas para probar teléfonos.
         _busq_limpia = busq_codigo.strip()
         _ahora_b = time.time()
         _marcas_b = [t for t in st.session_state.get("hist_busq_marcas", [])
                      if _ahora_b - t < 600]
-        if (_busq_limpia
-                and _busq_limpia != st.session_state.get("mi_codigo_residente", "")
-                and _busq_limpia != st.session_state.get("_hist_ultima_busq")):
-            _marcas_b.append(_ahora_b)
+        _es_nueva_busq = (
+            _busq_limpia
+            and _busq_limpia != st.session_state.get("mi_codigo_residente", "")
+            and _busq_limpia != st.session_state.get("_hist_ultima_busq")
+        )
+        _rl_hist = _estado_rate_limit()
+        with _rl_hist["lock"]:
+            _glob_b = [t for t in _rl_hist["hist_global"] if _ahora_b - t < 600]
+            if _es_nueva_busq:
+                _marcas_b.append(_ahora_b)
+                _glob_b.append(_ahora_b)
+            _rl_hist["hist_global"] = _glob_b
+            _global_bloqueada = len(_glob_b) > MAX_BUSQUEDAS_HIST_GLOBAL
         st.session_state._hist_ultima_busq = _busq_limpia
         st.session_state.hist_busq_marcas = _marcas_b
-        _busq_bloqueada = len(_marcas_b) > 10
+        _busq_bloqueada = (len(_marcas_b) > 10) or _global_bloqueada
 
         if _busq_bloqueada:
             st.error("Hiciste demasiadas búsquedas distintas seguidas. Espera unos "
@@ -6899,9 +6423,22 @@ padding:10px 16px;margin-top:12px;font-size:14px;">
                     with b4:
                         if st.button("Eliminar",key=f"del_{key_safe}",
                                      use_container_width=True):
-                            st.session_state.adm_accion_pendiente={
-                                "codigo":codigo,"tipo":"eliminar"}
-                            st.rerun()
+                            st.session_state[f"confirm_del_{key_safe}"] = True
+                    if st.session_state.get(f"confirm_del_{key_safe}"):
+                        st.warning(f"¿Seguro que deseas eliminar permanentemente el reporte **{esc(codigo)}**?")
+                        cd1, cd2 = st.columns(2)
+                        with cd1:
+                            if st.button("Sí, eliminar", key=f"del_ok_{key_safe}",
+                                         type="primary", use_container_width=True):
+                                st.session_state.pop(f"confirm_del_{key_safe}", None)
+                                st.session_state.adm_accion_pendiente={
+                                    "codigo":codigo,"tipo":"eliminar"}
+                                st.rerun()
+                        with cd2:
+                            if st.button("Cancelar", key=f"del_cancel_{key_safe}",
+                                         use_container_width=True):
+                                st.session_state.pop(f"confirm_del_{key_safe}", None)
+                                st.rerun()
 
                     tel_wa = extraer_telefono_whatsapp(rep.get("CodigoResidente", ""))
                     if tel_wa:
@@ -7042,32 +6579,45 @@ padding:10px 16px;margin-top:12px;font-size:14px;">
         st.markdown("---")
         st.markdown("#### Operaciones en lote")
 
+        conf_lote = st.checkbox(
+            "Confirmo aplicar cambio masivo de estado a los reportes",
+            key="adm_conf_lote_estado",
+        )
         col_b1, col_b2 = st.columns(2)
         with col_b1:
             if st.button("Marcar TODOS pendientes como En Proceso",
-                         use_container_width=True, key="adm_todos_proceso"):
+                         use_container_width=True, key="adm_todos_proceso",
+                         disabled=not conf_lote):
                 cambios = 0
                 for r in st.session_state.reportes:
                     if "Pendiente" in r.get("Estado",""):
                         r["Estado"] = "En proceso de recolección"
                         cambios += 1
                 guardar_reportes_disco(st.session_state.reportes)
+                st.session_state.adm_conf_lote_estado = False
                 st.success(f"{cambios} reporte(s) marcados como En proceso.")
                 st.rerun()
 
         with col_b2:
             if st.button("Marcar TODOS como Resueltos",
-                         use_container_width=True, key="adm_todos_resuelto"):
+                         use_container_width=True, key="adm_todos_resuelto",
+                         disabled=not conf_lote):
                 for r in st.session_state.reportes:
                     r["Estado"] = "Resuelto"
                 guardar_reportes_disco(st.session_state.reportes)
+                st.session_state.adm_conf_lote_estado = False
                 st.success(f"{len(st.session_state.reportes)} reportes marcados como resueltos.")
                 st.rerun()
 
         st.markdown("")
         st.markdown("**Eliminar reportes resueltos** (libera espacio del mapa):")
+        conf_limpiar_res = st.checkbox(
+            "Confirmo eliminar permanentemente todos los reportes resueltos",
+            key="adm_conf_limpiar_resueltos",
+        )
         if st.button("ELIMINAR todos los Resueltos del mapa",
-                     use_container_width=True, key="adm_limpiar_resueltos"):
+                     use_container_width=True, key="adm_limpiar_resueltos",
+                     disabled=not conf_limpiar_res):
             antes = len(st.session_state.reportes)
             _cods_resueltos = [r["Código"] for r in st.session_state.reportes
                                if "Resuelto" in r.get("Estado","")]
@@ -7076,6 +6626,7 @@ padding:10px 16px;margin-top:12px;font-size:14px;">
                 if "Resuelto" not in r.get("Estado","")
             ]
             guardar_reportes_disco(st.session_state.reportes, eliminados=_cods_resueltos)
+            st.session_state.adm_conf_limpiar_resueltos = False
             eliminados = antes - len(st.session_state.reportes)
             st.success(f"{eliminados} reporte(s) resuelto(s) eliminados del mapa.")
             st.rerun()
