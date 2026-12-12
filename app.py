@@ -87,6 +87,13 @@ from utils.storage import (
     restaurar_desde_github_si_vacio,
     subir_foto_evidencia_github,
 )
+from utils.users import (
+    autenticar_usuario,
+    cerrar_sesion_usuario,
+    registrar_usuario,
+    restaurar_usuarios_desde_github_si_vacio,
+    usuario_sesion_activa,
+)
 
 # ====================================================================
 # 1. CONFIGURACIÓN
@@ -543,6 +550,8 @@ if "reportes" not in st.session_state:
         respaldar_en_github(st.session_state.reportes)
     else:
         restaurar_desde_github_si_vacio()
+
+restaurar_usuarios_desde_github_si_vacio()
 
 if "mis_estados_vistos" not in st.session_state:
     st.session_state.mis_estados_vistos = {}
@@ -4023,9 +4032,12 @@ else:
 
 st.sidebar.markdown("---")
 
-PAGINAS = ["Reportar y Ver Mapa", "Información"]
+PAGINAS = ["Reportar y Ver Mapa", "Mi Cuenta", "Información"]
 if st.session_state.pop("ir_a_inicio", False):
     st.session_state.menu_radio = PAGINAS[0]   # el bot nos lleva a reportar
+    st.session_state.menu_extra = None
+if st.session_state.pop("ir_a_cuenta", False):
+    st.session_state.menu_radio = "Mi Cuenta"
     st.session_state.menu_extra = None
 menu_elegido = st.sidebar.radio(
     "Menú",
@@ -4033,6 +4045,18 @@ menu_elegido = st.sidebar.radio(
     key="menu_radio",
     on_change=lambda: st.session_state.update(menu_extra=None),
 )
+
+_usuario_actual = usuario_sesion_activa()
+if _usuario_actual:
+    st.sidebar.markdown(
+        f'<div class="badge-ok" style="font-size:12px;margin-top:4px;margin-bottom:6px;">'
+        f'Cuenta: @{esc(_usuario_actual["usuario"])}<br>'
+        f'<span style="font-weight:normal">{esc(_usuario_actual["nombre"])} · {esc(_usuario_actual["barrio"])}</span></div>',
+        unsafe_allow_html=True,
+    )
+    if st.sidebar.button("Cerrar sesión de usuario", key="usr_logout_side", use_container_width=True):
+        cerrar_sesion_usuario()
+        st.rerun()
 
 es_admin = admin_sesion_vigente()
 
@@ -4052,10 +4076,15 @@ with st.sidebar.expander("Más opciones"):
         revocar_datos_ubicacion()
         st.session_state.menu_extra = None
         st.rerun()
-    # El acceso al panel de administración solo existe para quien ya inició sesión
-    if es_admin and st.button("Panel Admin", use_container_width=True, key="ir_admin"):
-        st.session_state.menu_extra = "Panel Admin"
-        st.rerun()
+    # Acceso al panel admin desde el menú (ideal para celular, sin escribir ?admin=1)
+    if es_admin:
+        if st.button("Panel Admin", use_container_width=True, key="ir_admin"):
+            st.session_state.menu_extra = "Panel Admin"
+            st.rerun()
+    else:
+        if st.button("Acceso Administrador", use_container_width=True, key="abrir_login_admin"):
+            st.session_state.mostrar_login_admin = True
+            st.rerun()
     if st.session_state.get("menu_extra") and st.button(
             "Volver al inicio", use_container_width=True, key="ir_inicio"):
         st.session_state.menu_extra = None
@@ -4068,13 +4097,13 @@ if menu == "Reportar y Ver Mapa":
 
 st.sidebar.markdown("---")
 
-# El login de administrador NO se muestra a los ciudadanos. El personal entra con
-# la dirección de la app terminada en  ?admin=1  (la contraseña sigue siendo
-# necesaria, con bloqueo tras varios intentos fallidos).
+# El login de administrador se abre desde Más opciones -> Acceso Administrador
+# (o entrando por URL ?admin=1). Siempre protegido con contraseña + bloqueo servidor.
 _admin_en_url = str(st.query_params.get("admin", "")).strip().lower() in ("1", "true", "si")
+_mostrar_login_adm = _admin_en_url or st.session_state.get("mostrar_login_admin", False)
 
 if not es_admin:
-    if _admin_en_url:
+    if _mostrar_login_adm:
         with st.sidebar.expander("Acceso Administrador", expanded=True):
             pwd = st.text_input("Contraseña:", type="password", key="adm_pwd",
                                 placeholder="Ingresa la contraseña")
@@ -4083,11 +4112,16 @@ if not es_admin:
                 ok_adm, msg_adm = verificar_credenciales_admin(pwd)
                 if ok_adm:
                     st.session_state.admin_ok = True
+                    st.session_state.mostrar_login_admin = False
                     st.session_state.menu_extra = "Panel Admin"
                     st.success(msg_adm)
                     st.rerun()
                 else:
                     st.error(msg_adm)
+            if not _admin_en_url and st.button("Cancelar", key="adm_cancel",
+                                               use_container_width=True):
+                st.session_state.mostrar_login_admin = False
+                st.rerun()
 else:
     st.sidebar.markdown(
         '<div class="badge-ok" style="font-size:12px;margin-bottom:6px;">'
@@ -4097,6 +4131,7 @@ else:
     if st.sidebar.button("Cerrar sesión", key="adm_logout",
                          use_container_width=True):
         st.session_state.admin_ok = False
+        st.session_state.mostrar_login_admin = False
         st.session_state.pop("admin_login_ts", None)
         if st.session_state.get("menu_extra") == "Panel Admin":
             st.session_state.menu_extra = None
@@ -4888,7 +4923,12 @@ if menu == "Inicio y Mapa":
         progreso_pasos(_paso_r)
         st.markdown("")
 
-        if not es_residente():
+        if not usuario_sesion_activa():
+            badge("Debes crear un usuario o iniciar sesión para publicar reportes.", "warn")
+            if st.button("Ir a Crear usuario / Iniciar sesión", key="ir_cuenta_residuo", type="primary"):
+                st.session_state.ir_a_cuenta = True
+                st.rerun()
+        elif not es_residente():
             badge("Verifica tu dirección para reportar.", "warn")
         elif not clat or not dentro_clk:
             badge("Selecciona un punto dentro de la Comuna 2 en el mapa.", "warn")
@@ -5241,7 +5281,12 @@ if menu == "Inicio y Mapa":
         progreso_pasos(_paso_c, labels=["Dirección", "Punto en mapa", "Foto", "Registrar"])
         st.markdown("")
 
-        if not es_residente():
+        if not usuario_sesion_activa():
+            badge("Debes crear un usuario o iniciar sesión para registrar puntos críticos.", "warn")
+            if st.button("Ir a Crear usuario / Iniciar sesión", key="ir_cuenta_critico", type="primary"):
+                st.session_state.ir_a_cuenta = True
+                st.rerun()
+        elif not es_residente():
             badge("Verifica tu dirección para registrar alertas.", "warn")
         elif not clat or not dentro_clk:
             badge("Selecciona un punto dentro de la Comuna 2 en el mapa.", "warn")
@@ -5727,6 +5772,9 @@ if menu == "Inicio y Mapa":
                 "vivienda), márcalo como falso. Cada persona solo puede confirmar "
                 "o marcar un reporte una vez por sesión."
             )
+            _usr_conf = usuario_sesion_activa()
+            if not _usr_conf:
+                st.info("Inicia sesión o crea tu usuario en **Mi Cuenta** para confirmar o marcar reportes.")
             activos = [r for r in st.session_state.reportes if "Resuelto" not in r.get("Estado", "")]
             if "confirmados_sesion" not in st.session_state:
                 st.session_state.confirmados_sesion = set()
@@ -5749,7 +5797,7 @@ if menu == "Inicio y Mapa":
                         linea_info += " — **en revisión por la administración**"
                     st.markdown(linea_info)
                 with c_btn:
-                    ya_confirmado = cod in st.session_state.confirmados_sesion
+                    ya_confirmado = (cod in st.session_state.confirmados_sesion) or (not _usr_conf)
                     if st.button("Confirmar", key=f"confirmar_{cod}",
                                  disabled=ya_confirmado, use_container_width=True):
                         for rep in st.session_state.reportes:
@@ -5760,7 +5808,7 @@ if menu == "Inicio y Mapa":
                         guardar_reportes_disco(st.session_state.reportes)
                         st.rerun()
                 with c_btn_falso:
-                    ya_marcado_falso = cod in st.session_state.falsos_marcados_sesion
+                    ya_marcado_falso = (cod in st.session_state.falsos_marcados_sesion) or (not _usr_conf)
                     if st.button("No es basura", key=f"falso_{cod}",
                                  disabled=ya_marcado_falso, use_container_width=True,
                                  help="Márcalo si esta foto no muestra un residuo real "
@@ -6645,6 +6693,73 @@ padding:10px 16px;margin-top:12px;font-size:14px;">
                     st.rerun()
                 else:
                     st.error("Escribe exactamente CONFIRMAR para continuar.")
+
+elif menu == "Mi Cuenta":
+    st.title("Mi Cuenta — EcoCom2")
+    st.caption("Crea tu usuario o inicia sesión para publicar reportes y llevar tu historial en la Comuna 2.")
+
+    _usr = usuario_sesion_activa()
+    if _usr:
+        st.success(f"Sesión activa como **@{esc(_usr['usuario'])}** ({esc(_usr['nombre'])} · {esc(_usr['barrio'])})")
+        c_u1, c_u2 = st.columns(2)
+        with c_u1:
+            if st.button("Ir a Reportar y Ver Mapa", key="usr_ir_mapa", type="primary", use_container_width=True):
+                st.session_state.ir_a_inicio = True
+                st.rerun()
+        with c_u2:
+            if st.button("Cerrar sesión", key="usr_logout_page", use_container_width=True):
+                cerrar_sesion_usuario()
+                st.rerun()
+    else:
+        tab_login, tab_registro = st.tabs(["Iniciar sesión", "Crear usuario"])
+
+        with tab_login:
+            with st.form("form_login_usuario"):
+                u_login = st.text_input("Usuario", placeholder="Ej. brandon_sc")
+                p_login = st.text_input("Contraseña", type="password", placeholder="Tu contraseña")
+                btn_login = st.form_submit_button("Iniciar sesión", type="primary", use_container_width=True)
+                if btn_login:
+                    ok_u, msg_u, perfil = autenticar_usuario(u_login, p_login)
+                    if ok_u and perfil:
+                        st.session_state.usuario_activo = perfil
+                        st.session_state.mi_codigo_residente = f"@{perfil['usuario']}"
+                        st.session_state.barrio_recordado = perfil["barrio"]
+                        st.success(msg_u)
+                        st.session_state.ir_a_inicio = True
+                        st.rerun()
+                    else:
+                        st.error(msg_u)
+
+        with tab_registro:
+            with st.form("form_crear_usuario"):
+                r_nombre = st.text_input("Nombre o apodo", placeholder="Ej. Brandon Duque")
+                r_usuario = st.text_input(
+                    "Nombre de usuario",
+                    placeholder="Ej. brandon_sc (3-24 caracteres, sin espacios)",
+                )
+                r_barrio = st.selectbox("Tu barrio en la Comuna 2", BARRIOS)
+                r_pwd = st.text_input("Contraseña (mínimo 8 caracteres)", type="password")
+                r_pwd2 = st.text_input("Confirmar contraseña", type="password")
+                r_acepta = st.checkbox(
+                    "Acepto el tratamiento de mis datos de cuenta únicamente para gestión comunitaria (Ley 1581 de 2012)."
+                )
+                btn_crear = st.form_submit_button("Crear usuario", type="primary", use_container_width=True)
+                if btn_crear:
+                    if not r_acepta:
+                        st.error("Debes aceptar el aviso de tratamiento de datos para crear tu cuenta.")
+                    else:
+                        ok_r, msg_r, perfil_r = registrar_usuario(
+                            r_usuario, r_nombre, r_barrio, r_pwd, r_pwd2
+                        )
+                        if ok_r and perfil_r:
+                            st.session_state.usuario_activo = perfil_r
+                            st.session_state.mi_codigo_residente = f"@{perfil_r['usuario']}"
+                            st.session_state.barrio_recordado = perfil_r["barrio"]
+                            st.success(msg_r)
+                            st.session_state.ir_a_inicio = True
+                            st.rerun()
+                        else:
+                            st.error(msg_r)
 
 elif menu == "Información":
     st.title("EcoCom2 Circular IA")
